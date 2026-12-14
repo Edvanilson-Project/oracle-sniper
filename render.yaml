@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: oracle-sniper
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /
+    envVars:
+      - key: OCI_REGION
+        value: sa-saopaulo-1
+      - key: BOOT_GB
+        value: "100"
+      - key: OCI_USER
+        sync: false
+      - key: OCI_FINGERPRINT
+        sync: false
+      - key: OCI_TENANCY
+        sync: false
+      - key: OCI_KEY_CONTENT
+        sync: false
+      - key: CHECK_TOKEN
+        sync: false
