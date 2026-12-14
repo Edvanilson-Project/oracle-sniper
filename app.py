@@ -67,7 +67,7 @@ def check_once():
     from oci.core import ComputeClient, VirtualNetworkClient
     from oci.core.models import (
         CapacityReportInstanceShapeConfig,
-        CapacityReportShapeAvailability,
+        CreateCapacityReportShapeAvailabilityDetails,
         CreateComputeCapacityReportDetails,
         CreateVnicDetails,
         InstanceSourceViaImageDetails,
@@ -100,7 +100,7 @@ def check_once():
 
     # 2) Relatório oficial de capacidade, nos 3 fault domains de uma vez.
     availabilities = [
-        CapacityReportShapeAvailability(
+        CreateCapacityReportShapeAvailabilityDetails(
             instance_shape="VM.Standard.A1.Flex",
             fault_domain=f"FAULT-DOMAIN-{n}",
             instance_shape_config=CapacityReportInstanceShapeConfig(
