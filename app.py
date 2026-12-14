@@ -35,12 +35,22 @@ def normalize_key(key):
     return "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
 
 
+def clean_value(name):
+    value = os.environ[name].strip().strip('"').strip("'")
+    value = value.replace("\\n", "").replace("\n", "").replace("\r", "")
+    value = "".join(value.split())
+    prefix = name.replace("OCI_", "").lower() + "="
+    if value.lower().startswith(prefix):
+        value = value[len(prefix) :]
+    return value
+
+
 def oci_config():
     key = normalize_key(os.environ.get("OCI_KEY_CONTENT", ""))
     return {
-        "user": os.environ["OCI_USER"],
-        "fingerprint": os.environ["OCI_FINGERPRINT"],
-        "tenancy": os.environ["OCI_TENANCY"],
+        "user": clean_value("OCI_USER"),
+        "fingerprint": clean_value("OCI_FINGERPRINT"),
+        "tenancy": clean_value("OCI_TENANCY"),
         "region": REGION,
         "key_content": key,
     }
