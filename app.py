@@ -14,7 +14,7 @@ REGION = os.environ.get("OCI_REGION", "sa-saopaulo-1")
 BOOT_GB = int(os.environ.get("BOOT_GB", "100"))
 SSH_PUBLIC_KEY = os.environ.get(
     "SSH_PUBLIC_KEY",
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINjae5YKxM7y0HyaWXwLdMmyj2B8EH+5DgY9UBzdCYQE edvanilson.teles@gevan.com.br",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINjae5YKxM7y0HyaWXwLdMmyj2B8EH+5DgY9UBzdCYQE",
 )
 CHECK_TOKEN = os.environ.get("CHECK_TOKEN", "")
 
