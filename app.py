@@ -19,10 +19,24 @@ SSH_PUBLIC_KEY = os.environ.get(
 CHECK_TOKEN = os.environ.get("CHECK_TOKEN", "")
 
 
+def normalize_key(key):
+    key = key.strip().strip('"').strip("'")
+    key = key.replace("\\n", "\n")
+    key = key.replace("-----BEGIN PRIVATE KEY-----", "").replace(
+        "-----END PRIVATE KEY-----", ""
+    )
+    body = "".join(
+        line.strip()
+        for line in key.splitlines()
+        if line.strip() and "PRIVATE KEY" not in line
+    )
+    body = "".join(body.split())
+    lines = [body[i : i + 64] for i in range(0, len(body), 64)]
+    return "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
+
+
 def oci_config():
-    key = os.environ.get("OCI_KEY_CONTENT", "")
-    if "\\n" in key and "\n" not in key.strip():
-        key = key.replace("\\n", "\n")
+    key = normalize_key(os.environ.get("OCI_KEY_CONTENT", ""))
     return {
         "user": os.environ["OCI_USER"],
         "fingerprint": os.environ["OCI_FINGERPRINT"],
