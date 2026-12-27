@@ -144,12 +144,14 @@ def find_subnet(network, comp_ids):
         for vcn in vcns:
             if vcn.lifecycle_state != "AVAILABLE":
                 continue
-            subnets = network.list_subnets(
-                compartment_id=cid, vcn_id=vcn.id, display_name=SUBNET_NAME
-            ).data
-            for sn in subnets:
-                if sn.lifecycle_state == "AVAILABLE" and not sn.prohibit_public_ip_on_vnic:
-                    return sn
+            # A subnet pode estar em outro compartimento que a VCN.
+            for scid in comp_ids:
+                subnets = network.list_subnets(
+                    compartment_id=scid, vcn_id=vcn.id, display_name=SUBNET_NAME
+                ).data
+                for sn in subnets:
+                    if sn.lifecycle_state == "AVAILABLE" and not sn.prohibit_public_ip_on_vnic:
+                        return sn
     return None
 
 
@@ -208,6 +210,8 @@ def check_once():
         sort_order="DESC",
     ).data
     arm = [i for i in images if "aarch64" in (i.display_name or "")]
+    # Prefere a imagem completa; a "Minimal" fica só como reserva.
+    arm.sort(key=lambda i: "minimal" in (i.display_name or "").lower())
     if not arm:
         return {"status": "erro", "detalhe": "imagem Ubuntu ARM não encontrada"}
 
