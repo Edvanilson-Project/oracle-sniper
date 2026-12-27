@@ -5,16 +5,25 @@ on:
     - cron: "7,17,27,37,47,57 * * * *"
   workflow_dispatch:
 
+# Nunca duas execuções ao mesmo tempo: a segunda espera a primeira terminar.
+concurrency:
+  group: oracle-sniper
+  cancel-in-progress: false
+
 permissions:
   contents: read
+  actions: write   # para desligar o próprio agendamento quando o servidor existir
+  issues: write    # para abrir o aviso com o IP público
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       OCI_REGION: sa-saopaulo-1
       BOOT_GB: "100"
+      VCN_NAME: vcn-principal
+      SUBNET_NAME: subnet-publica
       OCI_USER: ${{ secrets.OCI_USER }}
       OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
       OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
@@ -25,4 +34,26 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python app.py check
+      - id: sniper
+        run: python app.py check
+
+      - name: Avisar com o IP e desligar o agendamento
+        if: steps.sniper.outputs.status == 'criado' || steps.sniper.outputs.status == 'ja_existe'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STATUS: ${{ steps.sniper.outputs.status }}
+          IP: ${{ steps.sniper.outputs.ip }}
+          ESTADO: ${{ steps.sniper.outputs.estado }}
+          SHAPE_INFO: ${{ steps.sniper.outputs.shape }}
+        run: |
+          TITLE="Servidor Oracle Always Free criado"
+          EXISTING=$(gh issue list --state all --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')
+          if [ -z "$EXISTING" ]; then
+            BODY=$(printf 'O caçador encontrou vaga e o servidor está de pé.\n\n- IP público: %s\n- Estado: %s\n- Tamanho: %s\n- Acesso: ssh ubuntu@%s\n\nO agendamento do caçador foi desligado. Para religar: Actions > Oracle Sniper > Enable workflow.' "${IP:-ainda sem IP, veja no painel da Oracle}" "$ESTADO" "$SHAPE_INFO" "${IP:-IP}")
+            gh issue create --title "$TITLE" --body "$BODY"
+          else
+            echo "Aviso já existe (issue #$EXISTING); não abro outro."
+          fi
+          gh workflow disable oracle-sniper.yml
+          echo "Agendamento desligado ($STATUS)."

@@ -1,23 +1,32 @@
-# Oracle Sniper no Render (grátis)
+# Oracle Sniper (grátis)
 
-Serviço web gratuito que, a cada chamada autenticada em `/check`, procura vaga
-Always Free da Oracle em São Paulo e cria o servidor se houver capacidade.
-Uma tentativa por chamada, sem rajada, sem custo, sem upgrade.
+Caçador de vaga Always Free da Oracle em São Paulo. Roda no GitHub Actions a
+cada 10 minutos e faz no máximo uma tentativa de criação por execução, sem
+rajada, sem custo e sem upgrade de conta.
 
-## Variáveis de ambiente (só no painel do Render, nunca no código)
+## O que cada execução faz
 
-- `OCI_USER` — OCID do usuário, do arquivo `~/.oci/config`
-- `OCI_FINGERPRINT` — fingerprint, do `~/.oci/config`
-- `OCI_TENANCY` — OCID da tenancy, do `~/.oci/config`
-- `OCI_KEY_CONTENT` — conteúdo completo do `~/.oci/oci_api_key.pem`
-- `CHECK_TOKEN` — uma senha longa inventada por você, para proteger o `/check`
+1. Confere em todos os compartimentos se já existe uma VM A1 que não esteja
+   terminada. Se existir, não cria nada.
+2. Tenta criar direto, sem depender do relatório de capacidade e sem fixar
+   fault domain: VM.Standard.A1.Flex, Ubuntu 24.04 ARM, 100 GB de disco, IP
+   público, na `subnet-publica` da `vcn-principal`. Alterna 2 OCPU/12 GB e
+   1 OCPU/6 GB conforme o horário. Nunca passa de 2 OCPU/12 GB nem de 200 GB.
+3. Falta de capacidade ou erro 429 contam como "sem vaga": nada de repetir na
+   mesma execução (as retentativas automáticas do SDK estão desligadas).
+4. Quando cria (ou acha uma já criada), espera ficar RUNNING, abre uma issue
+   com o IP público e desliga o próprio agendamento.
 
-## Como funciona
+## Segredos (Settings > Secrets and variables > Actions)
 
-- `GET /` — só confirma que o serviço está no ar.
-- `GET /check` com header `X-Check-Token` — confere inventário, consulta o
-  relatório oficial de capacidade e, se houver vaga, cria 1 VM A1
-  (alterna 2 OCPU/12 GB e 1 OCPU/6 GB conforme o horário), Ubuntu 24.04 ARM,
-  disco de 100 GB, IP público e a chave SSH pública já configurada.
-- O plano gratuito do Render dorme após 15 minutos sem uso; um agendamento
-  externo chama o `/check` a cada 30 minutos para acordar e tentar.
+`OCI_USER`, `OCI_FINGERPRINT`, `OCI_TENANCY`, `OCI_KEY_CONTENT`.
+
+## Render
+
+O `app.py` ainda tem um modo web (`render.yaml`) com a mesma lógica. Não deixe
+o Render e o GitHub Actions caçando ao mesmo tempo.
+
+## Atenção
+
+O GitHub desliga agendamentos de repositório público depois de 60 dias sem
+commit. Se o caçador ainda estiver rodando perto disso, faça um commit qualquer.
