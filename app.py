@@ -1,4 +1,4 @@
-"""Caçador de vaga Always Free da Oracle, hospedado no Render.
+"""Caçador de vaga Always Free da Oracle (GitHub Actions; o modo web serve ao Render).
 
 Cada chamada autenticada a /check faz NO MÁXIMO uma tentativa de criação.
 Sem loops, sem rajada: quem chama de tempos em tempos é um agendamento externo.
@@ -56,19 +56,114 @@ def oci_config():
     }
 
 
+SHAPE = "VM.Standard.A1.Flex"
+# Teto do Always Free: 4 OCPU / 24 GB de A1 e 200 GB de disco no total.
+# Este caçador nunca pede mais que 2 OCPU / 12 GB nem mais que 200 GB de disco.
+MAX_OCPUS = 2
+MAX_RAM_GB = 12
+MAX_BOOT_GB = 200
+MIN_BOOT_GB = 50
+VCN_NAME = os.environ.get("VCN_NAME", "vcn-principal")
+SUBNET_NAME = os.environ.get("SUBNET_NAME", "subnet-publica")
+INSTANCE_NAME = os.environ.get("INSTANCE_NAME", "arm-free-server")
+WAIT_RUNNING_SECONDS = int(os.environ.get("WAIT_RUNNING_SECONDS", "480"))
+# Estados em que a instância ainda conta como existente (não pode duplicar).
+GONE_STATES = ("TERMINATED", "TERMINATING")
+
+
 def pick_shape():
     # Alterna entre o máximo gratuito e a vaga menor, conforme o horário da chamada.
     minute = datetime.now(timezone.utc).minute
     return (2, 12) if minute < 30 else (1, 6)
 
 
+def boot_gb():
+    return max(MIN_BOOT_GB, min(BOOT_GB, MAX_BOOT_GB))
+
+
+def compartment_ids(identity, tenancy):
+    """Raiz e todos os compartimentos ativos, para o inventário enxergar tudo."""
+    ids = [tenancy]
+    try:
+        comps = identity.list_compartments(
+            compartment_id=tenancy,
+            compartment_id_in_subtree=True,
+            access_level="ACCESSIBLE",
+            lifecycle_state="ACTIVE",
+        ).data
+        ids += [c.id for c in comps]
+    except Exception:  # noqa: BLE001 - sem permissão: fica só com a raiz
+        pass
+    return ids
+
+
+def find_existing(compute, comp_ids):
+    """Qualquer A1 que não esteja terminada (inclui PROVISIONING, STARTING, STOPPED)."""
+    for cid in comp_ids:
+        for inst in compute.list_instances(compartment_id=cid).data:
+            if inst.shape == SHAPE and inst.lifecycle_state not in GONE_STATES:
+                return inst
+    return None
+
+
+def public_ip(compute, network, inst):
+    attachments = compute.list_vnic_attachments(
+        compartment_id=inst.compartment_id, instance_id=inst.id
+    ).data
+    for att in attachments:
+        if att.lifecycle_state != "ATTACHED" or not att.vnic_id:
+            continue
+        vnic = network.get_vnic(att.vnic_id).data
+        if vnic.public_ip:
+            return vnic.public_ip
+    return None
+
+
+def describe(compute, network, inst, status):
+    ip = None
+    if inst.lifecycle_state == "RUNNING":
+        try:
+            ip = public_ip(compute, network, inst)
+        except Exception:  # noqa: BLE001 - IP é informativo, não pode derrubar
+            ip = None
+    return {
+        "status": status,
+        "nome": inst.display_name,
+        "shape": inst.shape,
+        "ocpus": inst.shape_config.ocpus if inst.shape_config else None,
+        "ram_gb": inst.shape_config.memory_in_gbs if inst.shape_config else None,
+        "estado": inst.lifecycle_state,
+        "ip_publico": ip,
+    }
+
+
+def find_subnet(network, comp_ids):
+    """Só a subnet SUBNET_NAME dentro da VCN VCN_NAME, e só se aceitar IP público."""
+    for cid in comp_ids:
+        vcns = network.list_vcns(compartment_id=cid, display_name=VCN_NAME).data
+        for vcn in vcns:
+            if vcn.lifecycle_state != "AVAILABLE":
+                continue
+            subnets = network.list_subnets(
+                compartment_id=cid, vcn_id=vcn.id, display_name=SUBNET_NAME
+            ).data
+            for sn in subnets:
+                if sn.lifecycle_state == "AVAILABLE" and not sn.prohibit_public_ip_on_vnic:
+                    return sn
+    return None
+
+
+def is_out_of_capacity(err):
+    text = f"{getattr(err, 'code', '')} {getattr(err, 'message', '')}".lower()
+    return "out of host capacity" in text or "out_of_host_capacity" in text or (
+        "capacity" in text and getattr(err, "status", None) == 500
+    )
+
+
 def check_once():
     import oci
     from oci.core import ComputeClient, VirtualNetworkClient
     from oci.core.models import (
-        CapacityReportInstanceShapeConfig,
-        CreateCapacityReportShapeAvailabilityDetails,
-        CreateComputeCapacityReportDetails,
         CreateVnicDetails,
         InstanceSourceViaImageDetails,
         LaunchInstanceDetails,
@@ -78,65 +173,37 @@ def check_once():
 
     cfg = oci_config()
     tenancy = cfg["tenancy"]
-    compute = ComputeClient(cfg)
-    identity = IdentityClient(cfg)
-    network = VirtualNetworkClient(cfg)
+    # Sem retentativas automáticas do SDK: ele repetiria a criação várias vezes
+    # seguidas em erro 500/429, que é justamente a rajada que leva a bloqueio.
+    no_retry = oci.retry.NoneRetryStrategy()
+    compute = ComputeClient(cfg, retry_strategy=no_retry)
+    identity = IdentityClient(cfg, retry_strategy=no_retry)
+    network = VirtualNetworkClient(cfg, retry_strategy=no_retry)
 
-    # 1) Inventário: nunca duplicar.
-    instances = compute.list_instances(compartment_id=tenancy).data
-    active = [i for i in instances if i.lifecycle_state not in ("TERMINATED", "TERMINATING")]
-    for inst in active:
-        if inst.shape == "VM.Standard.A1.Flex":
-            return {"status": "ja_existe", "shape": inst.shape,
-                    "ocpus": inst.shape_config.ocpus,
-                    "ram_gb": inst.shape_config.memory_in_gbs,
-                    "estado": inst.lifecycle_state, "nome": inst.display_name}
+    # 1) Inventário em todos os compartimentos: nunca duplicar.
+    comp_ids = compartment_ids(identity, tenancy)
+    existing = find_existing(compute, comp_ids)
+    if existing:
+        return describe(compute, network, existing, "ja_existe")
 
     ocpus, ram = pick_shape()
+    ocpus, ram = min(ocpus, MAX_OCPUS), min(ram, MAX_RAM_GB)
     ads = identity.list_availability_domains(compartment_id=tenancy).data
     if not ads:
         return {"status": "erro", "detalhe": "nenhum availability domain"}
     ad = ads[0].name
 
-    # 2) Relatório oficial de capacidade, nos 3 fault domains de uma vez.
-    availabilities = [
-        CreateCapacityReportShapeAvailabilityDetails(
-            instance_shape="VM.Standard.A1.Flex",
-            fault_domain=f"FAULT-DOMAIN-{n}",
-            instance_shape_config=CapacityReportInstanceShapeConfig(
-                ocpus=float(ocpus), memory_in_gbs=float(ram)),
-        )
-        for n in (1, 2, 3)
-    ]
-    try:
-        report = compute.create_compute_capacity_report(
-            CreateComputeCapacityReportDetails(
-                compartment_id=tenancy,
-                availability_domain=ad,
-                shape_availabilities=availabilities,
-            )
-        ).data
-    except oci.exceptions.ServiceError as e:
-        return {"status": "erro_capacidade", "codigo": e.status, "detalhe": e.message}
+    # 2) Rede fixa: subnet-publica da vcn-principal.
+    subnet = find_subnet(network, comp_ids)
+    if not subnet:
+        return {"status": "erro",
+                "detalhe": f"subnet {SUBNET_NAME} da VCN {VCN_NAME} não encontrada ou sem IP público"}
 
-    free_fd = None
-    for item in report.shape_availabilities or []:
-        if item.availability_status == "AVAILABLE":
-            free_fd = item.fault_domain
-            break
-    if not free_fd:
-        return {"status": "sem_vaga", "tentou": f"{ocpus} OCPU/{ram} GB"}
-
-    # 3) Há vaga: subnet pública + imagem Ubuntu 24.04 ARM.
-    subnets = network.list_subnets(compartment_id=tenancy).data
-    public = [s for s in subnets if not s.prohibit_public_ip_on_vnic]
-    if not public:
-        return {"status": "erro", "detalhe": "nenhuma subnet pública"}
     images = compute.list_images(
         compartment_id=tenancy,
         operating_system="Canonical Ubuntu",
         operating_system_version="24.04",
-        shape="VM.Standard.A1.Flex",
+        shape=SHAPE,
         sort_by="TIMECREATED",
         sort_order="DESC",
     ).data
@@ -144,31 +211,58 @@ def check_once():
     if not arm:
         return {"status": "erro", "detalhe": "imagem Ubuntu ARM não encontrada"}
 
-    # 4) Uma única tentativa de criação, só Always Free.
+    # 3) Uma única tentativa de criação, direto, sem depender do relatório de
+    #    capacidade e sem fixar fault domain (a Oracle escolhe). Só Always Free.
+    tentou = f"{ocpus} OCPU/{ram} GB"
     try:
         inst = compute.launch_instance(
             LaunchInstanceDetails(
-                compartment_id=tenancy,
+                compartment_id=subnet.compartment_id,
                 availability_domain=ad,
-                fault_domain=free_fd,
-                display_name="arm-free-server",
-                shape="VM.Standard.A1.Flex",
+                display_name=INSTANCE_NAME,
+                shape=SHAPE,
                 shape_config=LaunchInstanceShapeConfigDetails(
                     ocpus=float(ocpus), memory_in_gbs=float(ram)),
                 source_details=InstanceSourceViaImageDetails(
-                    image_id=arm[0].id, boot_volume_size_in_gbs=BOOT_GB),
+                    image_id=arm[0].id, boot_volume_size_in_gbs=boot_gb()),
                 create_vnic_details=CreateVnicDetails(
-                    subnet_id=public[0].id, assign_public_ip=True),
+                    subnet_id=subnet.id, assign_public_ip=True),
                 metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
-            )
+            ),
+            retry_strategy=no_retry,
         ).data
     except oci.exceptions.ServiceError as e:
-        return {"status": "falha_criacao", "codigo": e.status, "detalhe": e.message,
-                "tentou": f"{ocpus} OCPU/{ram} GB"}
+        if is_out_of_capacity(e):
+            return {"status": "sem_vaga", "tentou": tentou}
+        if e.status == 429:
+            return {"status": "limitado_429", "tentou": tentou,
+                    "detalhe": "Oracle pediu para ir mais devagar; próxima tentativa só no próximo agendamento"}
+        return {"status": "falha_criacao", "codigo": e.status, "erro": e.code,
+                "detalhe": e.message, "tentou": tentou}
 
-    return {"status": "criado", "nome": inst.display_name, "shape": inst.shape,
-            "ocpus": ocpus, "ram_gb": ram, "disco_gb": BOOT_GB,
-            "estado": inst.lifecycle_state}
+    # 4) Criou: espera ficar RUNNING para ler o IP público.
+    try:
+        inst = oci.wait_until(
+            compute, compute.get_instance(inst.id), "lifecycle_state", "RUNNING",
+            max_wait_seconds=WAIT_RUNNING_SECONDS, max_interval_seconds=20,
+        ).data
+    except Exception:  # noqa: BLE001 - criou mesmo sem chegar a RUNNING a tempo
+        inst = compute.get_instance(inst.id).data
+    result = describe(compute, network, inst, "criado")
+    result["disco_gb"] = boot_gb()
+    return result
+
+
+def write_github_output(result):
+    """No GitHub Actions, expõe status e IP para os passos seguintes do workflow."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(f"status={result.get('status', '')}\n")
+        fh.write(f"ip={result.get('ip_publico') or ''}\n")
+        fh.write(f"estado={result.get('estado') or ''}\n")
+        fh.write(f"shape={result.get('ocpus') or ''} OCPU / {result.get('ram_gb') or ''} GB\n")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -205,7 +299,9 @@ if __name__ == "__main__":
 
     if len(sys.argv) > 1 and sys.argv[1] == "check":
         # Modo agendado (GitHub Actions): uma tentativa e imprime o resultado.
-        print(json.dumps(check_once(), ensure_ascii=False))
+        result = check_once()
+        print(json.dumps(result, ensure_ascii=False))
+        write_github_output(result)
     else:
         port = int(os.environ.get("PORT", "10000"))
         ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
