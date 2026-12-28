@@ -18,10 +18,12 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       OCI_REGION: sa-saopaulo-1
       BOOT_GB: "100"
+      ATTEMPTS: "8"
+      ATTEMPT_GAP_SECONDS: "60"
       VCN_NAME: vcn-principal
       SUBNET_NAME: subnet-publica
       OCI_USER: ${{ secrets.OCI_USER }}

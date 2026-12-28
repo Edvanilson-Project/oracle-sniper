@@ -71,10 +71,18 @@ WAIT_RUNNING_SECONDS = int(os.environ.get("WAIT_RUNNING_SECONDS", "480"))
 GONE_STATES = ("TERMINATED", "TERMINATING")
 
 
-def pick_shape():
-    # Alterna entre o máximo gratuito e a vaga menor, conforme o horário da chamada.
-    minute = datetime.now(timezone.utc).minute
-    return (2, 12) if minute < 30 else (1, 6)
+ATTEMPTS = int(os.environ.get("ATTEMPTS", "8"))
+ATTEMPT_GAP_SECONDS = int(os.environ.get("ATTEMPT_GAP_SECONDS", "60"))
+# Só "sem vaga" continua tentando; qualquer outro resultado encerra a execução.
+KEEP_TRYING = ("sem_vaga",)
+
+
+def pick_shape(attempt=None):
+    # Alterna entre o máximo gratuito e a vaga menor: por tentativa, quando
+    # houver várias na mesma execução, ou conforme o horário da chamada.
+    if attempt is None:
+        attempt = 0 if datetime.now(timezone.utc).minute < 30 else 1
+    return (2, 12) if attempt % 2 == 0 else (1, 6)
 
 
 def boot_gb():
@@ -174,7 +182,7 @@ def is_out_of_capacity(err):
     )
 
 
-def check_once():
+def check_once(attempt=None):
     import oci
     from oci.core import ComputeClient, VirtualNetworkClient
     from oci.core.models import (
@@ -200,7 +208,7 @@ def check_once():
     if existing:
         return describe(compute, network, existing, "ja_existe")
 
-    ocpus, ram = pick_shape()
+    ocpus, ram = pick_shape(attempt)
     ocpus, ram = min(ocpus, MAX_OCPUS), min(ram, MAX_RAM_GB)
     ads = identity.list_availability_domains(compartment_id=tenancy).data
     if not ads:
@@ -273,6 +281,27 @@ def check_once():
     return result
 
 
+def run_checks(attempts=None, gap=None, sleep=None):
+    """Até `attempts` tentativas espaçadas de `gap` segundos. Cada tentativa
+    refaz o inventário antes de criar, então nunca duplica. Para no primeiro
+    resultado que não seja "sem vaga" (criou, já existe, 429 ou erro)."""
+    import time
+
+    attempts = max(1, min(ATTEMPTS if attempts is None else attempts, 15))
+    gap = max(45, ATTEMPT_GAP_SECONDS if gap is None else gap)
+    sleep = sleep or time.sleep
+    result = {}
+    for n in range(attempts):
+        if n:
+            sleep(gap)
+        result = check_once(attempt=n)
+        result["tentativa"] = f"{n + 1}/{attempts}"
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        if result.get("status") not in KEEP_TRYING:
+            break
+    return result
+
+
 def write_github_output(result):
     """No GitHub Actions, expõe status e IP para os passos seguintes do workflow."""
     path = os.environ.get("GITHUB_OUTPUT")
@@ -319,8 +348,7 @@ if __name__ == "__main__":
 
     if len(sys.argv) > 1 and sys.argv[1] == "check":
         # Modo agendado (GitHub Actions): uma tentativa e imprime o resultado.
-        result = check_once()
-        print(json.dumps(result, ensure_ascii=False))
+        result = run_checks()
         write_github_output(result)
     else:
         port = int(os.environ.get("PORT", "10000"))
