@@ -137,22 +137,34 @@ def describe(compute, network, inst, status):
     }
 
 
+def _norm(name):
+    return "".join(ch for ch in (name or "").lower() if ch.isalnum())
+
+
 def find_subnet(network, comp_ids):
-    """Só a subnet SUBNET_NAME dentro da VCN VCN_NAME, e só se aceitar IP público."""
+    """Prefere a subnet SUBNET_NAME da VCN VCN_NAME (nome sem diferença de
+    maiúsculas, espaço, hífen ou sublinhado). Se não achar pelo nome e houver
+    exatamente uma subnet pública na conta, usa essa. Devolve (subnet, aviso)."""
+    vcns = []
     for cid in comp_ids:
-        vcns = network.list_vcns(compartment_id=cid, display_name=VCN_NAME).data
-        for vcn in vcns:
-            if vcn.lifecycle_state != "AVAILABLE":
-                continue
-            # A subnet pode estar em outro compartimento que a VCN.
-            for scid in comp_ids:
-                subnets = network.list_subnets(
-                    compartment_id=scid, vcn_id=vcn.id, display_name=SUBNET_NAME
-                ).data
-                for sn in subnets:
-                    if sn.lifecycle_state == "AVAILABLE" and not sn.prohibit_public_ip_on_vnic:
-                        return sn
-    return None
+        vcns += [v for v in network.list_vcns(compartment_id=cid).data
+                 if v.lifecycle_state == "AVAILABLE"]
+    public, seen = [], []
+    for vcn in vcns:
+        for scid in comp_ids:  # a subnet pode estar em outro compartimento
+            for sn in network.list_subnets(compartment_id=scid, vcn_id=vcn.id).data:
+                if sn.lifecycle_state != "AVAILABLE":
+                    continue
+                pub = not sn.prohibit_public_ip_on_vnic
+                seen.append(f"{vcn.display_name}/{sn.display_name}" + ("" if pub else " (privada)"))
+                if not pub:
+                    continue
+                public.append(sn)
+                if _norm(vcn.display_name) == _norm(VCN_NAME) and _norm(sn.display_name) == _norm(SUBNET_NAME):
+                    return sn, None
+    if len(public) == 1:
+        return public[0], f"subnet {SUBNET_NAME} não achada pelo nome; usei a única pública: {seen}"
+    return None, f"subnet {SUBNET_NAME} da VCN {VCN_NAME} não encontrada; subnets vistas: {seen}"
 
 
 def is_out_of_capacity(err):
@@ -196,10 +208,9 @@ def check_once():
     ad = ads[0].name
 
     # 2) Rede fixa: subnet-publica da vcn-principal.
-    subnet = find_subnet(network, comp_ids)
+    subnet, aviso_rede = find_subnet(network, comp_ids)
     if not subnet:
-        return {"status": "erro",
-                "detalhe": f"subnet {SUBNET_NAME} da VCN {VCN_NAME} não encontrada ou sem IP público"}
+        return {"status": "erro", "detalhe": aviso_rede}
 
     images = compute.list_images(
         compartment_id=tenancy,
@@ -237,7 +248,10 @@ def check_once():
         ).data
     except oci.exceptions.ServiceError as e:
         if is_out_of_capacity(e):
-            return {"status": "sem_vaga", "tentou": tentou}
+            r = {"status": "sem_vaga", "tentou": tentou}
+            if aviso_rede:
+                r["aviso_rede"] = aviso_rede
+            return r
         if e.status == 429:
             return {"status": "limitado_429", "tentou": tentou,
                     "detalhe": "Oracle pediu para ir mais devagar; próxima tentativa só no próximo agendamento"}
@@ -254,6 +268,8 @@ def check_once():
         inst = compute.get_instance(inst.id).data
     result = describe(compute, network, inst, "criado")
     result["disco_gb"] = boot_gb()
+    if aviso_rede:
+        result["aviso_rede"] = aviso_rede
     return result
 
 
